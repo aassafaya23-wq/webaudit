@@ -1,0 +1,103 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  backend-checks:
+    name: Backend - lint et tests unitaires
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webaudit-backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: webaudit-backend/package-lock.json
+
+      - name: Installer les dependances
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests unitaires
+        run: npx jest tests/unit --ci
+
+      - name: Audit de securite
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+  frontend-build:
+    name: Frontend - build de production
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webaudit-frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: webaudit-frontend/package-lock.json
+
+      - name: Installer les dependances
+        run: npm ci
+
+      - name: Build de production
+        run: npx ng build --configuration production
+
+      - name: Uploader le build
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: webaudit-frontend/dist/webaudit-frontend
+          retention-days: 7
+  deploy:
+    name: Deploiement VPS
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend-checks, frontend-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Telecharger le build frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist
+
+      - name: Deployer sur le VPS via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            cd ${{ secrets.VPS_APP_DIR }}
+            git pull origin main
+            cd webaudit-backend
+            npm ci --omit=dev
+            npm run migrate
+            pm2 reload ecosystem.config.js --update-env
+            pm2 save
+
+      - name: Copier le build frontend sur le VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: 'frontend-dist/*'
+          target: '${{ secrets.VPS_APP_DIR }}/webaudit-frontend/dist/webaudit-frontend'
+          strip_components: 1

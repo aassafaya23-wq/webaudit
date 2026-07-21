@@ -1,0 +1,15 @@
+{
+  "scripts_to_add": {
+    "worker": "node src/queue/audit.worker.js",
+    "worker:dev": "nodemon src/queue/audit.worker.js"
+  },
+  "dependencies_to_add": {
+    "lighthouse": "^11.4.0",
+    "puppeteer": "^21.1.1",
+    "cheerio": "^1.0.0-rc.12",
+    "@axe-core/puppeteer": "^4.8.0",
+    "wappalyzer-core": "^6.10.63",
+    "text-readability": "^0.2.0",
+    "croner": "^7.0.0"
+  }
+}

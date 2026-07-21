@@ -1,0 +1,154 @@
+/**
+ * Audits Model — Étape 4
+ * Requêtes SQL pour audits
+ */
+
+const { pool } = require('../../config/database');
+
+class AuditsModel {
+  /**
+   * Créer un nouvel audit
+   */
+  static async create(projectId, userId, triggerType = 'manual') {
+    const [result] = await pool.query(
+      `INSERT INTO audits (project_id, user_id, trigger_type, status, progress, created_at)
+       VALUES (?, ?, ?, 'pending', 0, NOW())`,
+      [projectId, userId, triggerType]
+    );
+    return result.insertId;
+  }
+
+  /**
+   * Récupérer un audit par ID
+   */
+  static async findById(auditId) {
+    const [rows] = await pool.query('SELECT * FROM audits WHERE id = ?', [auditId]);
+    return rows[0];
+  }
+
+  /**
+   * Mettre à jour le statut et la progression
+   */
+  static async updateProgress(auditId, status, progress, currentStep) {
+    await pool.query(
+      'UPDATE audits SET status = ?, progress = ?, current_step = ?, locked_at = NOW() WHERE id = ?',
+      [status, progress, currentStep, auditId]
+    );
+  }
+
+  /**
+   * Sauvegarder les résultats
+   */
+  static async saveResults(auditId, globalScore, categoryScores, issues) {
+    const rawResults = JSON.stringify(issues);
+    const categoryScoresJson = JSON.stringify(categoryScores);
+
+    await pool.query(
+      `UPDATE audits 
+       SET status = 'completed', progress = 100, global_score = ?, category_scores = ?, 
+           raw_results = ?, finished_at = NOW(), locked_at = NULL, locked_by = NULL
+       WHERE id = ?`,
+      [globalScore, categoryScoresJson, rawResults, auditId]
+    );
+
+    // Sauvegarder les issues
+    for (const issue of issues) {
+      await pool.query(
+        `INSERT INTO issues (audit_id, category, severity, code, title, details)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [auditId, issue.code.split('_')[0].toLowerCase(), issue.severity, issue.code, issue.title, JSON.stringify(issue)]
+      );
+    }
+  }
+
+  /**
+   * Marquer un audit comme échoué
+   */
+  static async markFailed(auditId, errorMessage) {
+    await pool.query(
+      `UPDATE audits 
+       SET status = 'failed', error_message = ?, locked_at = NULL, locked_by = NULL, finished_at = NOW()
+       WHERE id = ?`,
+      [errorMessage, auditId]
+    );
+  }
+
+  /**
+   * Récupérer les audits d'un projet (paginés)
+   */
+  static async findByProject(projectId, limit = 20, offset = 0) {
+    const [rows] = await pool.query(
+      `SELECT * FROM audits WHERE project_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [projectId, limit, offset]
+    );
+    return rows;
+  }
+
+  /**
+   * Récupérer les issues d'un audit
+   */
+  static async findIssues(auditId, filters = {}) {
+    let query = 'SELECT * FROM issues WHERE audit_id = ?';
+    const params = [auditId];
+
+    if (filters.category) {
+      query += ' AND category = ?';
+      params.push(filters.category);
+    }
+
+    if (filters.severity) {
+      query += ' AND severity = ?';
+      params.push(filters.severity);
+    }
+
+    const [rows] = await pool.query(query, params);
+    return rows;
+  }
+
+  /**
+   * Compter les audits d'un utilisateur aujourd'hui
+   */
+  static async countTodayByUser(userId) {
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) as count FROM audits 
+       WHERE user_id = ? AND DATE(created_at) = CURDATE()`,
+      [userId]
+    );
+    return rows[0].count;
+  }
+
+  /**
+   * Compter les audits d'une IP aujourd'hui
+   */
+  static async countTodayByIP(clientIp) {
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) as count FROM audits 
+       WHERE client_ip = ? AND DATE(created_at) = CURDATE()`,
+      [clientIp]
+    );
+    return rows[0].count;
+  }
+
+  /**
+   * Récupérer les audits en pending (pour le worker)
+   */
+  static async getPending(limit = 1) {
+    const [rows] = await pool.query(
+      `SELECT * FROM audits 
+       WHERE status = 'pending' AND attempts < 3 
+       ORDER BY created_at ASC LIMIT ? FOR UPDATE SKIP LOCKED`,
+      [limit]
+    );
+    return rows;
+  }
+
+  /**
+   * Supprimer un audit
+   */
+  static async delete(auditId) {
+    await pool.query('DELETE FROM issues WHERE audit_id = ?', [auditId]);
+    await pool.query('DELETE FROM audits WHERE id = ?', [auditId]);
+  }
+}
+
+module.exports = AuditsModel;

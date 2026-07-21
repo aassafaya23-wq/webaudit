@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+
+/**
+ * Audit Worker — Étape 4
+ * Traite les audits en attente de la file MySQL
+ * Polling 3 secondes, réessais automatiques, zombie cleanup
+ */
+
+const os = require('os');
+const logger = require('../utils/logger');
+const { pool } = require('../config/database');
+const { closeBrowser, setupCleanup } = require('../audit-engine/utils/browser');
+const { runAudit } = require('../audit-engine');
+const AuditsModel = require('../modules/audits/audits.model');
+
+const WORKER_ID = `${os.hostname()}:${process.pid}`;
+const POLL_INTERVAL = 3000; // 3 secondes
+const ZOMBIE_TIMEOUT = 10 * 60 * 1000; // 10 minutes
+const ZOMBIE_CHECK_INTERVAL = 5 * 60 * 1000; // 5 minutes
+
+let isRunning = true;
+
+/**
+ * Nettoyer les audits "zombie" (running mais locked_at trop ancien)
+ */
+async function cleanupZombies() {
+  try {
+    const [result] = await pool.query(
+      `UPDATE audits 
+       SET status = 'pending', attempts = 0, locked_at = NULL, locked_by = NULL
+       WHERE status = 'running' AND locked_at < DATE_SUB(NOW(), INTERVAL 10 MINUTE)`
+    );
+
+    if (result.changedRows > 0) {
+      logger.info(`Cleaned up ${result.changedRows} zombie audits`);
+    }
+  } catch (err) {
+    logger.error('Zombie cleanup failed:', err.message);
+  }
+}
+
+/**
+ * Traiter un seul audit
+ */
+async function processAudit(audit) {
+  const auditId = audit.id;
+  logger.info(`[${WORKER_ID}] Processing audit ${auditId}...`);
+
+  try {
+    // Marquer comme en cours
+    await AuditsModel.updateProgress(auditId, 'running', 0, 'collect');
+
+    // Callback de progression
+    const updateProgress = async (progress, step, message) => {
+      logger.debug(`[Audit ${auditId}] ${message} (${progress}%)`);
+      await AuditsModel.updateProgress(auditId, 'running', progress, step);
+    };
+
+    // Lancer l'audit
+    const results = await runAudit(audit.url, auditId, updateProgress);
+
+    // Sauvegarder les résultats
+    await AuditsModel.saveResults(auditId, results.globalScore, results.categoryScores, results.issues);
+
+    logger.info(`[Audit ${auditId}] Completed with score ${results.globalScore}`);
+  } catch (err) {
+    logger.error(`[Audit ${auditId}] Failed:`, err.message);
+
+    // Incrémenter les tentatives
+    const [auditRow] = await pool.query('SELECT attempts FROM audits WHERE id = ?', [auditId]);
+    const attempts = (auditRow[0]?.attempts || 0) + 1;
+
+    if (attempts < 3) {
+      // Remettre en pending pour réessai
+      await pool.query(
+        'UPDATE audits SET status = "pending", attempts = ?, locked_at = NULL, locked_by = NULL WHERE id = ?',
+        [attempts, auditId]
+      );
+      logger.info(`[Audit ${auditId}] Queued for retry (${attempts}/3)`);
+    } else {
+      // Max retries atteint
+      await AuditsModel.markFailed(auditId, err.message);
+      logger.error(`[Audit ${auditId}] Failed after 3 attempts`);
+    }
+  }
+}
+
+/**
+ * Boucle de polling
+ */
+async function pollingLoop() {
+  while (isRunning) {
+    try {
+      // Récupérer le prochain audit pending (SKIP LOCKED)
+      const audits = await AuditsModel.getPending(1);
+
+      if (audits.length > 0) {
+        const audit = audits[0];
+
+        // Verrouiller l'audit
+        await pool.query(
+          'UPDATE audits SET status = "running", locked_by = ?, locked_at = NOW() WHERE id = ?',
+          [WORKER_ID, audit.id]
+        );
+
+        // Traiter
+        await processAudit(audit);
+      }
+
+      // Attendre avant le prochain poll
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL));
+    } catch (err) {
+      logger.error('Polling error:', err.message);
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL));
+    }
+  }
+}
+
+/**
+ * Démarrer le worker
+ */
+async function start() {
+  logger.info(`Worker started [${WORKER_ID}]`);
+  setupCleanup();
+
+  // Cleanup initial
+  await cleanupZombies();
+
+  // Cleanup périodique toutes les 5 minutes
+  setInterval(cleanupZombies, ZOMBIE_CHECK_INTERVAL);
+
+  // Boucle de polling
+  await pollingLoop();
+}
+
+/**
+ * Graceful shutdown
+ */
+process.on('SIGTERM', async () => {
+  logger.info('SIGTERM received, shutting down gracefully...');
+  isRunning = false;
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await closeBrowser();
+  process.exit(0);
+});
+
+process.on('SIGINT', async () => {
+  logger.info('SIGINT received, shutting down gracefully...');
+  isRunning = false;
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await closeBrowser();
+  process.exit(0);
+});
+
+// Démarrer
+start().catch((err) => {
+  logger.error('Worker fatal error:', err);
+  process.exit(1);
+});
